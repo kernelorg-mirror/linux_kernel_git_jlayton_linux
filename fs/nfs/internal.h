@@ -626,6 +626,14 @@ int  nfs_reconfigure(struct fs_context *);
 /* write.c */
 void nfs_write_congestion_charge(struct nfs_pgio_header *hdr);
 void nfs_write_congestion_uncharge(struct nfs_pgio_header *hdr);
+/* What nfs_writepages() does when a WRITE goes to a congested client */
+enum nfs_congestion_mode {
+	NFS_CONGESTION_WAIT,	/* wait for the congestion to clear */
+	NFS_CONGESTION_STOP,	/* stop; leave the rest to async writeback */
+};
+
+int nfs_flush_nowait(struct address_space *mapping);
+void nfs_flush_async(struct inode *inode, enum nfs_congestion_mode mode);
 extern void nfs_pageio_init_write(struct nfs_pageio_descriptor *pgio,
 			struct inode *inode, int ioflags, bool force_mds,
 			const struct nfs_pgio_completion_ops *compl_ops);
