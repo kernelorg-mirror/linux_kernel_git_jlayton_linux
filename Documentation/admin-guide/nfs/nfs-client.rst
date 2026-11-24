@@ -60,6 +60,63 @@ containers unless it is overridden by a value written to
 namespace of the process which writes.
 
 
+Write congestion control
+========================
+
+The NFS client limits how much buffered write data it has in flight to a
+server. The limit is set in /proc/sys/fs/nfs/nfs_congestion_kb. By
+default it scales with the square root of system memory, capped at
+256 MB.
+
+The limit applies to each NFS client instance separately, and counts the
+bytes in WRITE requests that have been submitted to the server and not
+yet completed, including WRITEs still waiting for a transport slot and
+WRITEs handled locally by LOCALIO. Once that count exceeds the limit,
+the client instance is marked congested, and a process writing back
+dirty data to it waits after its next WRITE until the count falls to
+three quarters of the limit. This applies to writeback by the flusher
+threads as well as to fsync(), close() and sync(). Data that the client
+is still gathering into a WRITE is not counted, and O_DIRECT writes are
+neither counted nor throttled. A value of 0 makes each writer wait after
+every WRITE until all WRITEs in flight to that server have completed.
+The exception is the last WRITE sent by fsync(), close() or sync(),
+which go on to wait for their own WRITEs instead.
+
+All mounts of one server that use the same server address, NFS version
+and minor version, transport protocol, network namespace and transport
+security settings, including any TLS credentials, share a client
+instance, and therefore one limit. Mounts that differ in any of these
+get separate instances and separate limits.
+
+Mounts that share a client instance share its congestion state, even if
+their other mount options differ. In particular, a "soft" mount can
+share a client instance with a "hard" mount of the same server. If the
+server stops responding, the hard mount's WRITEs are retried
+indefinitely and keep the count above the limit. Writers on the soft
+mount then wait for that congestion to clear, even after their own
+WRITEs have timed out, unless they receive a fatal signal. A soft mount
+gets its own limit only if it differs from the hard mount in one of the
+ways listed above.
+
+With pNFS, each data server normally has its own client instance and its
+own limit, separate from the metadata server's, and a writer waits only
+when its own WRITE goes to a congested server. The data in flight to all
+servers together can therefore reach the limit times the number of
+servers: nfs_congestion_kb bounds the queue to each server, not the
+total memory under writeback, which is still bounded by the VM's dirty
+limits. An NFSv4.1 data server can share a client instance with a mount
+of the same server, including the metadata server itself, when the
+address and the other settings above match. The two then share one
+limit. Writes through the block and SCSI layouts go directly to block
+devices and are not counted.
+
+Background writeback for a mount runs in one flusher thread, and the
+files layout stripes the WRITEs for a file across its data servers in
+turn. A slow data server can therefore still stall background writeback
+for the whole mount. Data servers are isolated from each other only for
+independent writers, such as fsync() of separate files.
+
+
 The DNS resolver
 ================
 
