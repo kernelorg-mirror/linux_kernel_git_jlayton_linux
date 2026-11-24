@@ -60,6 +60,48 @@ containers unless it is overridden by a value written to
 namespace of the process which writes.
 
 
+Write congestion control
+========================
+
+The NFS client limits how much buffered write data it has in flight to a
+server. The limit is set in /proc/sys/fs/nfs/nfs_congestion_kb. By
+default it scales with the square root of system memory, capped at
+256 MB.
+
+The limit applies to each NFS client instance separately, and counts the
+bytes in WRITE requests that have been sent to the server and not yet
+completed. Once that count exceeds the limit, the client instance is
+marked congested, and a process writing back dirty data to it waits
+after its next WRITE until the count falls to three quarters of the
+limit. This applies to writeback by the flusher threads as well as to
+fsync(), close() and sync(). Writes queued in the client but not yet
+sent are not counted, and O_DIRECT writes are neither counted nor
+throttled. A value of 0 makes each writer wait after every WRITE until
+all WRITEs in flight to that server have completed.
+
+All mounts of one server that use the same NFS version and minor
+version, transport protocol, network namespace and transport security
+policy share a client instance, and therefore one limit. Mounts that
+differ in any of these get separate instances and separate limits.
+
+With pNFS, each data server has its own client instance and its own
+limit, separate from the metadata server's, and a writer waits only when
+its own WRITE goes to a congested server. The data in flight to all
+servers together can therefore reach the limit times the number of
+servers: nfs_congestion_kb bounds the queue to each server, not the
+total memory under writeback, which is still bounded by the VM's dirty
+limits. A server that acts as both metadata server and data server for
+a client gets two limits, because a client instance is never shared
+between the two roles. Writes through the block and SCSI layouts go
+directly to block devices and are not counted.
+
+Background writeback for a mount runs in one flusher thread, and the
+files layout stripes the WRITEs for a file across its data servers in
+turn. A slow data server can therefore still stall background writeback
+for the whole mount. Data servers are isolated from each other only for
+independent writers, such as fsync() of separate files.
+
+
 The DNS resolver
 ================
 
