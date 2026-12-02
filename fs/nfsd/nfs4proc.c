@@ -1377,7 +1377,7 @@ nfsd4_deleg_set_times(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	struct iattr iattr = { };
 	struct timespec64 now;
 	struct inode *inode;
-	bool deleg_mtime = false;
+	bool deleg_atime = false, deleg_mtime = false;
 	__be32 status;
 	int host_err;
 
@@ -1390,8 +1390,10 @@ nfsd4_deleg_set_times(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	now = current_time(inode);
 	if (setattr->sa_bmval[2] & FATTR4_WORD2_TIME_DELEG_ACCESS) {
 		iattr.ia_atime = setattr->sa_deleg_atime;
-		if (nfsd4_vet_deleg_time(&iattr.ia_atime, &dp->dl_atime, &now))
+		if (nfsd4_vet_deleg_time(&iattr.ia_atime, &dp->dl_atime, &now)) {
 			iattr.ia_valid |= ATTR_ATIME | ATTR_ATIME_SET;
+			deleg_atime = true;
+		}
 	}
 	if (setattr->sa_bmval[2] & FATTR4_WORD2_TIME_DELEG_MODIFY) {
 		iattr.ia_mtime = setattr->sa_deleg_mtime;
@@ -1409,6 +1411,15 @@ nfsd4_deleg_set_times(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	iattr.ia_valid |= ATTR_FORCE;
 	inode_lock(inode);
 	host_err = notify_change(&nop_mnt_idmap, fhp->fh_dentry, &iattr, NULL);
+	/*
+	 * As cb_getattr_update_times() does, record the raw times applied,
+	 * so that a CB_GETATTR reply repeating them is dropped and one
+	 * repeating an older raw time is applied.
+	 */
+	if (!host_err && deleg_atime)
+		dp->dl_cb_atime = setattr->sa_deleg_atime;
+	if (!host_err && deleg_mtime)
+		dp->dl_cb_mtime = setattr->sa_deleg_mtime;
 	inode_unlock(inode);
 	if (host_err)
 		return nfserrno(host_err);
