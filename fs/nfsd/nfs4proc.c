@@ -1418,8 +1418,16 @@ nfsd4_deleg_set_times(struct svc_rqst *rqstp, struct svc_fh *fhp,
 	 */
 	if (!host_err && deleg_atime)
 		dp->dl_cb_atime = setattr->sa_deleg_atime;
-	if (!host_err && deleg_mtime)
+	if (!host_err && deleg_mtime) {
 		dp->dl_cb_mtime = setattr->sa_deleg_mtime;
+		/*
+		 * Other clients' GETATTRs report ncf_initial_cinfo rather
+		 * than the inode's change attribute, and a CB_GETATTR reply
+		 * repeating this mtime applies nothing. A newer delegated
+		 * mtime marks the file modified, so change moves with it.
+		 */
+		dp->dl_cb_fattr.ncf_file_modified = true;
+	}
 	inode_unlock(inode);
 	if (host_err)
 		return nfserrno(host_err);
