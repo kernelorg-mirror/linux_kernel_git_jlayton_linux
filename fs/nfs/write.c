@@ -1027,6 +1027,38 @@ int nfs_flush_nowait(struct address_space *mapping)
 }
 EXPORT_SYMBOL_GPL(nfs_flush_nowait);
 
+/**
+ * nfs_wb_unthrottled - write back an inode and wait, ignoring congestion
+ * @inode: inode to write back
+ *
+ * Write back all dirty data of @inode and wait for the WRITEs to complete,
+ * without waiting for write congestion to clear. Unstable data is not
+ * committed here; COMMIT is left to the usual writeback. Errors stay
+ * recorded in the mapping for fsync() to report.
+ *
+ * Return: 0, or a negative errno if starting writeback failed.
+ */
+int nfs_wb_unthrottled(struct inode *inode)
+{
+	struct address_space *mapping = inode->i_mapping;
+	struct writeback_control wbc = {
+		.sync_mode	= WB_SYNC_ALL,
+		.nr_to_write	= LONG_MAX,
+		.range_start	= 0,
+		.range_end	= LLONG_MAX,
+	};
+	int ret = 0;
+
+	if (mapping_tagged(mapping, PAGECACHE_TAG_DIRTY)) {
+		wbc_attach_fdatawrite_inode(&wbc, inode);
+		ret = __nfs_writepages(mapping, &wbc, NFS_CONGESTION_IGNORE, 0);
+		wbc_detach_inode(&wbc);
+	}
+	filemap_fdatawait_keep_errors(mapping);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(nfs_wb_unthrottled);
+
 /*
  * Insert a write request into an inode
  */

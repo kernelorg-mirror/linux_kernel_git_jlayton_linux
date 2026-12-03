@@ -1555,7 +1555,8 @@ static bool can_open_delegated(const struct inode *inode, fmode_t fmode,
 	delegation = nfs4_get_valid_delegation(inode);
 	if (!delegation)
 		return false;
-	if ((delegation->type & fmode) != fmode)
+	if ((delegation->type & fmode) != fmode ||
+	    test_bit(NFS_DELEGATION_RETURN_PENDING, &delegation->flags))
 		goto out_put_delegation;
 
 	switch (claim) {
@@ -1864,6 +1865,7 @@ int update_open_stateid(struct nfs4_state *state,
 	spin_lock(&deleg_cur->lock);
 	if (!deleg_cur->inode ||
 	   test_bit(NFS_DELEGATION_RETURNING, &deleg_cur->flags) ||
+	   test_bit(NFS_DELEGATION_RETURN_PENDING, &deleg_cur->flags) ||
 	    (deleg_cur->type & fmode) != fmode)
 		goto no_delegation_unlock;
 

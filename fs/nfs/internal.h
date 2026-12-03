@@ -634,6 +634,7 @@ enum nfs_congestion_mode {
 };
 
 int nfs_flush_nowait(struct address_space *mapping);
+int nfs_wb_unthrottled(struct inode *inode);
 void nfs_flush_async(struct inode *inode, enum nfs_congestion_mode mode);
 extern void nfs_pageio_init_write(struct nfs_pageio_descriptor *pgio,
 			struct inode *inode, int ioflags, bool force_mds,
