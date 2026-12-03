@@ -75,13 +75,16 @@ marked congested, and a process writing back dirty data to it waits
 after its next WRITE until the count falls to three quarters of the
 limit. This applies to writeback by the flusher threads as well as to
 fsync(), close() and sync(). The exception is close() of a file under an
-NFSv4 write delegation whose space_limit lets the client keep the data
-cached: it starts writeback without waiting, and once the server is
-congested it hands the remaining dirty data to a background work item,
-which is throttled as usual. Writes queued in the client but not yet
-sent are not counted, and O_DIRECT writes are neither counted nor
-throttled. A value of 0 makes each writer wait after every WRITE until
-all WRITEs in flight to that server have completed.
+NFSv4 write delegation, which never waits: it stops starting writeback
+and hands the remaining dirty data to a background work item, which is
+throttled as usual. When the delegation is returned and no file is open
+for write, data left dirty that way is written back first, without
+throttling, so that other clients opening the file afterwards see it.
+On a mount with nocto, the delegation is returned without waiting.
+Writes queued in the client but not yet sent are not counted, and
+O_DIRECT writes are neither counted nor throttled. A value of 0 makes
+each writer wait after every WRITE until all WRITEs in flight to that
+server have completed.
 
 All mounts of one server that use the same NFS version and minor
 version, transport protocol, network namespace and transport security
