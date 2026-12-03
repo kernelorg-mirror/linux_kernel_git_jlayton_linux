@@ -347,6 +347,8 @@ struct nfs4_copy_state {
 #define NFS_INO_REQ_DIR_DELEG	(13)		/* Request a directory delegation */
 #define NFS_INO_FLUSH_ASYNC	(14)		/* async flush queued or running */
 #define NFS_INO_FLUSH_ASYNC_AGAIN (15)		/* async flush requested again */
+#define NFS_INO_FLUSH_IGNORE	(16)		/* ...same, ignoring congestion */
+#define NFS_INO_FLUSH_IGNORE_AGAIN (17)
 
 static inline struct nfs_inode *NFS_I(const struct inode *inode)
 {

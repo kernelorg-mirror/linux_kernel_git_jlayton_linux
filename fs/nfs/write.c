@@ -806,7 +806,7 @@ static int __nfs_writepages(struct address_space *mapping,
 		nfs_pageio_init_write(&pgio, inode, priority, false,
 				      &nfs_async_write_completion_ops);
 		pgio.pg_io_completion = ioc;
-		pgio.pg_throttle = 1;
+		pgio.pg_throttle = mode != NFS_CONGESTION_IGNORE;
 		while ((folio = writeback_iter(mapping, wbc, folio, &err))) {
 			err = nfs_do_writepage(folio, wbc, &pgio);
 			folio_unlock(folio);
@@ -890,11 +890,22 @@ struct nfs_flush_async {
 	enum nfs_congestion_mode	mode;
 };
 
+/*
+ * Each mode has its own pair of bits, so that a request to ignore
+ * congestion doesn't queue behind a throttled flush that is waiting on
+ * it: the two run side by side, and the throttled one finds the folios
+ * already under writeback or clean.
+ */
 static void nfs_flush_async_bits(enum nfs_congestion_mode mode,
 				 int *active, int *again)
 {
-	*active = NFS_INO_FLUSH_ASYNC;
-	*again = NFS_INO_FLUSH_ASYNC_AGAIN;
+	if (mode == NFS_CONGESTION_IGNORE) {
+		*active = NFS_INO_FLUSH_IGNORE;
+		*again = NFS_INO_FLUSH_IGNORE_AGAIN;
+	} else {
+		*active = NFS_INO_FLUSH_ASYNC;
+		*again = NFS_INO_FLUSH_ASYNC_AGAIN;
+	}
 }
 
 static void nfs_flush_async_work(struct work_struct *work)

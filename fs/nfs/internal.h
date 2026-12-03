@@ -630,6 +630,7 @@ void nfs_write_congestion_uncharge(struct nfs_pgio_header *hdr);
 enum nfs_congestion_mode {
 	NFS_CONGESTION_WAIT,	/* wait for the congestion to clear */
 	NFS_CONGESTION_STOP,	/* stop; leave the rest to async writeback */
+	NFS_CONGESTION_IGNORE,	/* don't ask for congestion feedback */
 };
 
 int nfs_flush_nowait(struct address_space *mapping);
