@@ -998,6 +998,7 @@ out_free:
 out_clear:
 	clear_bit(active, flags);
 }
+EXPORT_SYMBOL_GPL(nfs_flush_async);
 
 /**
  * nfs_flush_nowait - start writeback without waiting on congestion

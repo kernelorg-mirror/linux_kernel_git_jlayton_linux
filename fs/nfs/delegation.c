@@ -612,6 +612,52 @@ abort:
 	return err;
 }
 
+/*
+ * Is the file still open for write? A context stays on open_files after its
+ * file is released, until the requests that pin it complete, so look at
+ * NFS_CONTEXT_FILE_OPEN rather than at the list itself.
+ */
+static bool nfs_inode_has_open_writers(struct inode *inode)
+{
+	struct nfs_open_context *ctx;
+
+	lockdep_assert_held(&inode->i_lock);
+	list_for_each_entry(ctx, &NFS_I(inode)->open_files, list) {
+		if ((ctx->mode & FMODE_WRITE) &&
+		    test_bit(NFS_CONTEXT_FILE_OPEN, &ctx->flags))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * A write delegation is going back to the server, and nothing in the return
+ * path writes back the file's dirty data. Close-to-open consistency only
+ * covers data written before a close(), so if no file is open for write,
+ * start writeback of that data now, without waiting for it and without
+ * throttling it: once the delegation is gone, another client can open the
+ * file. While a writer is open, the other client is owed nothing yet, and
+ * unthrottled writeback would let this file's dirty data jump ahead of
+ * every other writer to the server.
+ *
+ * nfs_flush_async() does the writeback from a work item. It must not run in
+ * the state manager: it takes folio locks, and a folio lock holder can be
+ * waiting on a WRITE that needs state recovery.
+ */
+static void nfs_delegation_return_writeback(struct inode *inode,
+					    struct nfs_delegation *delegation)
+{
+	bool writers;
+
+	if (!S_ISREG(inode->i_mode) || !(delegation->type & FMODE_WRITE))
+		return;
+	spin_lock(&inode->i_lock);
+	writers = nfs_inode_has_open_writers(inode);
+	spin_unlock(&inode->i_lock);
+	if (!writers)
+		nfs_flush_async(inode, NFS_CONGESTION_IGNORE);
+}
+
 static int nfs_return_one_delegation(struct nfs_server *server)
 {
 	struct nfs_delegation *delegation;
@@ -634,6 +680,11 @@ static int nfs_return_one_delegation(struct nfs_server *server)
 		spin_unlock(&delegation->lock);
 		goto out_put_delegation;
 	}
+	spin_unlock(&delegation->lock);
+
+	nfs_delegation_return_writeback(inode, delegation);
+
+	spin_lock(&delegation->lock);
 	if (test_bit(NFS_DELEGATION_REVOKED, &delegation->flags) ||
 	    test_and_set_bit(NFS_DELEGATION_RETURNING, &delegation->flags)) {
 		spin_unlock(&delegation->lock);
