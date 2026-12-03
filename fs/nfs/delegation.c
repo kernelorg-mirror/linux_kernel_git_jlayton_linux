@@ -658,11 +658,21 @@ static void nfs_delegation_wb_put(struct nfs_delegation_wb *wb)
 	kfree(wb);
 }
 
+/* The return stopped waiting for writeback: close-to-open may be broken */
+static void nfs_delegation_return_timed_out(struct inode *inode,
+					    struct nfs_delegation *delegation)
+{
+	if (!test_and_set_bit(NFS_DELEGATION_RETURN_TIMED_OUT,
+			      &delegation->flags))
+		trace_nfs4_delegreturn_writeback_timeout(inode, delegation);
+}
+
 static void nfs_delegation_wb_finish(struct nfs_delegation_wb *wb,
 				     bool timed_out)
 {
 	struct nfs_delegation *delegation = wb->delegation;
-	struct nfs_server *server = NFS_SERVER(wb->inode);
+	struct inode *inode = wb->inode;
+	struct nfs_server *server = NFS_SERVER(inode);
 	bool owner;
 
 	spin_lock(&delegation->lock);
@@ -675,9 +685,14 @@ static void nfs_delegation_wb_finish(struct nfs_delegation_wb *wb,
 	if (!owner)
 		return;
 
-	/* The deadline can no longer do anything; drop its reference */
-	if (!timed_out && cancel_delayed_work(&wb->deadline))
-		nfs_delegation_wb_put(wb);
+	if (timed_out) {
+		nfs_delegation_return_timed_out(inode, delegation);
+	} else {
+		trace_nfs4_delegreturn_writeback_done(inode, delegation);
+		/* The deadline can no longer do anything; drop its reference */
+		if (cancel_delayed_work(&wb->deadline))
+			nfs_delegation_wb_put(wb);
+	}
 	if (test_bit(NFS_DELEGATION_REVOKED, &delegation->flags))
 		return;
 	nfs_mark_return_delegation(server, delegation);
@@ -745,8 +760,10 @@ static bool nfs_delegation_defer_return(struct nfs_server *server,
 		return true;
 	deadline = nfs_delegation_start_return_clock(server, delegation);
 	now = jiffies;
-	if (time_after_eq(now, deadline))
+	if (time_after_eq(now, deadline)) {
+		nfs_delegation_return_timed_out(inode, delegation);
 		return false;
+	}
 
 	wb = kmalloc_obj(*wb, GFP_NOFS);
 	if (!wb)
@@ -780,6 +797,7 @@ static bool nfs_delegation_defer_return(struct nfs_server *server,
 	set_bit(NFS_DELEGATION_RETURN_PENDING, &delegation->flags);
 	spin_unlock(&delegation->lock);
 
+	trace_nfs4_delegreturn_writeback_defer(inode, delegation);
 	queue_delayed_work(system_dfl_wq, &wb->deadline, deadline - now);
 	queue_work(system_dfl_wq, &wb->work);
 	return true;

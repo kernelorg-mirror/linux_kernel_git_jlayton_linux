@@ -45,6 +45,7 @@ enum {
 	NFS_DELEGATION_DELEGTIME,
 	NFS_DELEGATION_RETURN_PENDING,
 	NFS_DELEGATION_RETURN_DEADLINE,
+	NFS_DELEGATION_RETURN_TIMED_OUT,
 };
 
 int nfs_inode_set_delegation(struct inode *inode, const struct cred *cred,
