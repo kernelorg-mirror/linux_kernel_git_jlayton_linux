@@ -75,12 +75,16 @@ WRITEs handled locally by LOCALIO. Once that count exceeds the limit,
 the client instance is marked congested, and a process writing back
 dirty data to it waits after its next WRITE until the count falls to
 three quarters of the limit. This applies to writeback by the flusher
-threads as well as to fsync(), close() and sync(). Data that the client
+threads as well as to fsync(), close() and sync(). The exception is
+close() of a file under an NFSv4 write delegation whose space_limit lets
+the client keep the data cached: it starts writeback without waiting,
+and once the server is congested it hands the remaining dirty data to a
+background work item, which is throttled as usual. Data that the client
 is still gathering into a WRITE is not counted, and O_DIRECT writes are
 neither counted nor throttled. A value of 0 makes each writer wait after
-every WRITE until all WRITEs in flight to that server have completed.
-The exception is the last WRITE sent by fsync(), close() or sync(),
-which go on to wait for their own WRITEs instead.
+every WRITE until all WRITEs in flight to that server have completed,
+except after the last WRITE sent by fsync(), close() or sync(), which go
+on to wait for their own WRITEs instead.
 
 All mounts of one server that use the same server address, NFS version
 and minor version, transport protocol, network namespace and transport
