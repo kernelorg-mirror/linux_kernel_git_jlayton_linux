@@ -84,6 +84,10 @@ struct nfsd_localio_operations {
 	void (*nfsd_file_dio_alignment)(struct nfsd_file *,
 					u32 *, u32 *, u32 *);
 	void (*nfsd_file_mark_written)(struct nfsd_file *);
+	ssize_t (*nfsd_file_write_iter)(struct nfsd_file *,
+					const struct net *, u64,
+					struct kiocb *, struct iov_iter *);
+	struct net *(*nfsd_file_net_get)(struct nfsd_file *);
 } ____cacheline_aligned;
 
 extern void nfsd_localio_ops_init(void);
