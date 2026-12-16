@@ -1727,7 +1727,7 @@ unhash_delegation_locked(struct nfs4_delegation *dp, unsigned short statusmask)
 		atomic_inc(&dp->dl_stid.sc_client->cl_admin_revoked);
 
 	/* Ensure that deleg break won't try to requeue it */
-	++dp->dl_time;
+	WRITE_ONCE(dp->dl_time, dp->dl_time + 1);
 	spin_lock(&fp->fi_lock);
 	list_del_init(&dp->dl_perclnt);
 	dp->dl_stid.sc_client->cl_deleg_count--;
@@ -6559,7 +6559,13 @@ nfs4_share_conflict(struct svc_fh *current_fh, unsigned int deny_type)
 	return ret;
 }
 
-static bool nfsd4_deleg_present(const struct inode *inode)
+/**
+ * nfsd4_deleg_present - check without locking for leases on a file
+ * @inode: the file
+ *
+ * Return: true if @inode may have a lease, such as a delegation's.
+ */
+bool nfsd4_deleg_present(const struct inode *inode)
 {
 	struct file_lock_context *ctx = locks_inode_context(inode);
 
@@ -6665,7 +6671,7 @@ static bool nfsd4_cb_recall_prepare(struct nfsd4_callback *cb)
 	 */
 	spin_lock(&nn->deleg_lock);
 	if (delegation_hashed(dp) && dp->dl_time == 0) {
-		dp->dl_time = ktime_get_boottime_seconds();
+		WRITE_ONCE(dp->dl_time, ktime_get_boottime_seconds());
 		list_add_tail(&dp->dl_recall_lru, &nn->del_recall_lru);
 	}
 	spin_unlock(&nn->deleg_lock);
@@ -6797,6 +6803,63 @@ nfsd_break_deleg_cb(struct file_lease *fl)
 
 	nfsd_break_one_deleg(dp);
 	return false;
+}
+
+/**
+ * nfsd4_recall_own_deleg_times - recall a client's own timestamp delegation
+ * @clp: the client sending a plain SETATTR of time_access or time_modify
+ * @inode: the file whose times the SETATTR sets
+ *
+ * A plain time set, by the holder of a timestamp delegation (e.g. root
+ * running touch -d), can move a time back or forward. The holder takes
+ * the new time into its own copy only once it processes the reply, so its
+ * times from a CB_GETATTR answered before that, or from a SETATTR of
+ * delegated times sent before it, are older. Vetting against the
+ * grant-time values can accept them, and they would undo the set.
+ *
+ * The holder's own SETATTR doesn't break its lease, so recall the
+ * delegation here, as a conflicting access would. The caller waits
+ * briefly for the return and then makes the set, or returns
+ * NFS4ERR_DELAY, and the holder retries the set once it has returned the
+ * delegation. Its DELEGRETURN applies its times before the set, and once
+ * the delegation is unhashed, no holder time is applied. The caller must
+ * first check that the set is permitted, so that a request that would
+ * fail recalls nothing.
+ *
+ * Return: true if @clp holds a timestamp delegation on @inode, which is
+ * now being recalled.
+ */
+bool nfsd4_recall_own_deleg_times(struct nfs4_client *clp, struct inode *inode)
+{
+	struct file_lock_context *ctx = locks_inode_context(inode);
+	struct nfs4_delegation *dp;
+	struct file_lease *fl;
+	bool found = false;
+
+	if (!clp || !ctx)
+		return false;
+	spin_lock(&ctx->flc_lock);
+	for_each_file_lock(fl, &ctx->flc_lease) {
+		if (fl->fl_lmops != &nfsd_lease_mng_ops)
+			continue;
+		dp = fl->c.flc_owner;
+		if (dp->dl_stid.sc_client != clp ||
+		    !deleg_attrs_deleg(dp->dl_type))
+			continue;
+		/*
+		 * As __break_lease() does, under flc_lock. Once a recall has
+		 * been sent, dl_time is set and the laundromat revokes the
+		 * delegation if it isn't returned, so a retried SETATTR
+		 * needn't send another. Until then, as when the backchannel
+		 * was down, a retry sends it again.
+		 */
+		if (!READ_ONCE(dp->dl_time))
+			nfsd_break_deleg_cb(fl);
+		found = true;
+		break;
+	}
+	spin_unlock(&ctx->flc_lock);
+	return found;
 }
 
 /**
