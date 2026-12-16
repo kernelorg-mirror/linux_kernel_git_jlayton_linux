@@ -1031,6 +1031,7 @@ void nfsd4_stop_copies(struct net *net, struct list_head *to_stop);
 int nfsd_net_cb_init(struct nfsd_net *nn);
 void nfsd_net_cb_shutdown(struct nfsd_net *nn);
 bool nfsd4_deleg_file_written(struct file *f);
+void nfsd4_deleg_file_modified(struct file *f);
 #else
 static inline int nfsd4_revoke_states(struct nfsd_net *nn, struct super_block *sb)
 {
@@ -1061,6 +1062,9 @@ static inline void nfsd_net_cb_shutdown(struct nfsd_net *nn)
 static inline bool nfsd4_deleg_file_written(struct file *f)
 {
 	return false;
+}
+static inline void nfsd4_deleg_file_modified(struct file *f)
+{
 }
 #endif
 
