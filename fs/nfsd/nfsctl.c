@@ -251,6 +251,20 @@ static ssize_t write_unlock_ip(struct file *file, char *buf, size_t size)
 }
 
 /*
+ * Refuse to unlock a frozen filesystem. Cancelling an async COPY waits
+ * for its thread, which may be waiting for the thaw, and revoking state
+ * can drop the last reference to an unlinked file, whose final iput
+ * waits for the thaw too.
+ */
+static bool nfsd_unlock_sb_frozen(struct super_block *sb)
+{
+	if (!sb_start_write_trylock(sb))
+		return true;
+	sb_end_write(sb);
+	return false;
+}
+
+/*
  * write_unlock_fs - Release all locks on a local file system
  *
  * Experimental.
@@ -295,6 +309,10 @@ static ssize_t write_unlock_fs(struct file *file, char *buf, size_t size)
 	 * 2.  Is that directory a mount point, or
 	 * 3.  Is that directory the root of an exported file system?
 	 */
+	if (nfsd_unlock_sb_frozen(path.dentry->d_sb)) {
+		error = -EBUSY;
+		goto out;
+	}
 	error = nlmsvc_unlock_all_by_sb(path.dentry->d_sb);
 	nn = net_generic(netns(file), nfsd_net_id);
 	mutex_lock(&nn->nfsd_mutex);
@@ -305,7 +323,7 @@ static ssize_t write_unlock_fs(struct file *file, char *buf, size_t size)
 		error = -EINVAL;
 	}
 	mutex_unlock(&nn->nfsd_mutex);
-
+out:
 	path_put(&path);
 	return error;
 }
@@ -2884,6 +2902,10 @@ int nfsd_nl_unlock_filesystem_doit(struct sk_buff *skb,
 	if (error)
 		return error;
 
+	if (nfsd_unlock_sb_frozen(path.dentry->d_sb)) {
+		error = -EBUSY;
+		goto out;
+	}
 	error = nlmsvc_unlock_all_by_sb(path.dentry->d_sb);
 
 	mutex_lock(&nn->nfsd_mutex);
@@ -2894,7 +2916,7 @@ int nfsd_nl_unlock_filesystem_doit(struct sk_buff *skb,
 		error = -EINVAL;
 	}
 	mutex_unlock(&nn->nfsd_mutex);
-
+out:
 	path_put(&path);
 	return error;
 }
