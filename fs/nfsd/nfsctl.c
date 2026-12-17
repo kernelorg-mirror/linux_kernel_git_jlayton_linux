@@ -2957,8 +2957,9 @@ int nfsd_nl_unlock_export_doit(struct sk_buff *skb, struct genl_info *info)
 
 	mutex_lock(&nn->nfsd_mutex);
 	if (test_bit(NFSD_NET_UP, &nn->flags)) {
-		nfsd_file_close_export(net, &path);
-		nfsd4_revoke_export_states(nn, &path);
+		error = nfsd_file_close_export(net, &path);
+		if (!error)
+			nfsd4_revoke_export_states(nn, &path);
 	} else
 		error = -EINVAL;
 	mutex_unlock(&nn->nfsd_mutex);
