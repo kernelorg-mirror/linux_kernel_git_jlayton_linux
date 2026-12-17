@@ -1477,8 +1477,15 @@ static void __nfsd_update_cmtime_attr(struct file *f, unsigned int flags)
 		nfsd_cmtime_notice(inode, ret);
 }
 
+/* How nfsd4_finalize_deleg_timestamps() gets freeze protection */
+enum nfsd4_freeze {
+	NFSD4_FREEZE_TRY,	/* leave the times alone while frozen */
+	NFSD4_FREEZE_WAIT,	/* wait for a thaw */
+	NFSD4_FREEZE_HELD,	/* the caller holds it */
+};
+
 static void nfsd4_finalize_deleg_timestamps(struct nfs4_delegation *dp, struct file *f,
-					    bool may_wait)
+					    enum nfsd4_freeze freeze)
 {
 	/* don't do anything if FMODE_NOCMTIME isn't set */
 	if ((READ_ONCE(f->f_mode) & FMODE_NOCMTIME) == 0)
@@ -1500,42 +1507,54 @@ static void nfsd4_finalize_deleg_timestamps(struct nfs4_delegation *dp, struct f
 	 * FMODE_NOCMTIME is clear now, so nothing later sets the times.
 	 * DELEGRETURN waits for a thaw as the WRITEs did. The laundromat
 	 * and NFSD shutdown may not, so they leave the times alone while
-	 * the filesystem is frozen.
+	 * the filesystem is frozen. A caller that already holds freeze
+	 * protection says so: taking it again could fail, or wait for a
+	 * freeze that waits for the caller.
 	 */
-	if (may_wait) {
+	switch (freeze) {
+	case NFSD4_FREEZE_WAIT:
 		file_start_write(f);
-	} else if (!file_start_write_trylock(f)) {
-		nfsd_cmtime_notice(file_inode(f), -EBUSY);
-		return;
+		break;
+	case NFSD4_FREEZE_TRY:
+		if (!file_start_write_trylock(f)) {
+			nfsd_cmtime_notice(file_inode(f), -EBUSY);
+			return;
+		}
+		break;
+	case NFSD4_FREEZE_HELD:
+		break;
 	}
 	/* Stamp everything to "now" */
 	__nfsd_update_cmtime_attr(f, ATTR_ATIME);
-	file_end_write(f);
+	if (freeze != NFSD4_FREEZE_HELD)
+		file_end_write(f);
 }
 
-static void nfs4_unlock_deleg_lease(struct nfs4_delegation *dp, bool may_wait)
+static void nfs4_unlock_deleg_lease(struct nfs4_delegation *dp,
+				    enum nfsd4_freeze freeze)
 {
 	struct nfs4_file *fp = dp->dl_stid.sc_file;
 	struct nfsd_file *nf = rcu_dereference_protected(fp->fi_deleg_file, 1);
 
 	WARN_ON_ONCE(!fp->fi_delegees);
 
-	nfsd4_finalize_deleg_timestamps(dp, nf->nf_file, may_wait);
+	nfsd4_finalize_deleg_timestamps(dp, nf->nf_file, freeze);
 	kernel_setlease(nf->nf_file, F_UNLCK, NULL, (void **)&dp);
 	nfsd_fsnotify_recalc_mask(nf);
 	put_deleg_file(fp);
 }
 
-static void __destroy_unhashed_deleg(struct nfs4_delegation *dp, bool may_wait)
+static void __destroy_unhashed_deleg(struct nfs4_delegation *dp,
+				     enum nfsd4_freeze freeze)
 {
 	put_clnt_odstate(dp->dl_clnt_odstate);
-	nfs4_unlock_deleg_lease(dp, may_wait);
+	nfs4_unlock_deleg_lease(dp, freeze);
 	nfs4_put_stid(&dp->dl_stid);
 }
 
 static void destroy_unhashed_deleg(struct nfs4_delegation *dp)
 {
-	__destroy_unhashed_deleg(dp, false);
+	__destroy_unhashed_deleg(dp, NFSD4_FREEZE_TRY);
 }
 
 /**
@@ -1646,12 +1665,15 @@ static void destroy_delegation(struct nfs4_delegation *dp, bool may_wait)
 	unhashed = unhash_delegation_locked(dp, SC_STATUS_CLOSED);
 	spin_unlock(&nn->deleg_lock);
 	if (unhashed)
-		__destroy_unhashed_deleg(dp, may_wait);
+		__destroy_unhashed_deleg(dp, may_wait ? NFSD4_FREEZE_WAIT :
+							NFSD4_FREEZE_TRY);
 }
 
 /**
  * revoke_delegation - dispose of a delegation the server has revoked
  * @dp: delegation to dispose of
+ * @freeze: NFSD4_FREEZE_HELD if the caller holds freeze protection on
+ *	    @dp's filesystem, else NFSD4_FREEZE_TRY
  *
  * The caller holds a reference on @dp, which this function consumes.
  * On NFSv4.1 and newer, @dp's sc_status must already carry
@@ -1667,7 +1689,8 @@ static void destroy_delegation(struct nfs4_delegation *dp, bool may_wait)
  * Context: Takes and releases the client's cl_lock; may sleep after
  *          dropping it.
  */
-static void revoke_delegation(struct nfs4_delegation *dp)
+static void revoke_delegation(struct nfs4_delegation *dp,
+			      enum nfsd4_freeze freeze)
 {
 	struct nfs4_client *clp = dp->dl_stid.sc_client;
 
@@ -1693,14 +1716,14 @@ static void revoke_delegation(struct nfs4_delegation *dp)
 		dp->dl_stid.sc_status |= SC_STATUS_CLOSED;
 		spin_unlock(&clp->cl_lock);
 		nfs4_put_stid(&dp->dl_stid);
-		destroy_unhashed_deleg(dp);
+		__destroy_unhashed_deleg(dp, freeze);
 		return;
 	}
 	list_add(&dp->dl_recall_lru, &clp->cl_revoked);
 	dp->dl_stid.sc_status |= SC_STATUS_FREEABLE;
 out:
 	spin_unlock(&clp->cl_lock);
-	destroy_unhashed_deleg(dp);
+	__destroy_unhashed_deleg(dp, freeze);
 }
 
 /*
@@ -2139,7 +2162,7 @@ static void revoke_one_stid(struct nfsd_net *nn, struct nfs4_client *clp,
 			dp = NULL;
 		spin_unlock(&nn->deleg_lock);
 		if (dp) {
-			revoke_delegation(dp);
+			revoke_delegation(dp, NFSD4_FREEZE_TRY);
 			drop_stid_export(clp, stid);
 		} else
 			nfs4_put_stid(stid);
@@ -8129,7 +8152,7 @@ nfs4_laundromat(struct nfsd_net *nn)
 					dl_recall_lru);
 		clp = dp->dl_stid.sc_client;
 		list_del_init(&dp->dl_recall_lru);
-		revoke_delegation(dp);
+		revoke_delegation(dp, NFSD4_FREEZE_TRY);
 		put_client_no_renew(clp);
 	}
 
