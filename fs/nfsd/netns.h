@@ -189,6 +189,8 @@ struct nfsd_net {
 	struct idr	s2s_cp_stateids;
 	spinlock_t	s2s_cp_lock;
 	atomic_t	pending_async_copies;
+	/* copies an unlock has cancelled but not yet stopped */
+	atomic_t	stopping_async_copies;
 
 	/*
 	 * Version information

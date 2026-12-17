@@ -10623,6 +10623,14 @@ nfs4_state_shutdown_net(struct net *net)
 	struct list_head *pos, *next, reaplist;
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
 
+	/*
+	 * An unlock that cancelled copies stops them after dropping
+	 * nfsd_mutex. They hold references on their clients and files, and
+	 * may still send CB_OFFLOAD, so wait for them before tearing down.
+	 */
+	wait_var_event(&nn->stopping_async_copies,
+		       !atomic_read(&nn->stopping_async_copies));
+
 	shrinker_free(nn->nfsd_courtesy_shrinker);
 	shrinker_free(nn->nfsd_deleg_shrinker);
 	cancel_work_sync(&nn->nfsd_courtesy_work);

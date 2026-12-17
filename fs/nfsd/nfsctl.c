@@ -282,6 +282,7 @@ static bool nfsd_unlock_sb_frozen(struct super_block *sb)
  */
 static ssize_t write_unlock_fs(struct file *file, char *buf, size_t size)
 {
+	LIST_HEAD(copies);
 	struct path path;
 	char *fo_path;
 	int error;
@@ -319,13 +320,15 @@ static ssize_t write_unlock_fs(struct file *file, char *buf, size_t size)
 	nn = net_generic(netns(file), nfsd_net_id);
 	mutex_lock(&nn->nfsd_mutex);
 	if (test_bit(NFSD_NET_UP, &nn->flags)) {
-		if (nfsd4_cancel_copy_by_sb(netns(file), path.dentry->d_sb) ||
+		if (nfsd4_cancel_copy_by_sb(netns(file), path.dentry->d_sb,
+					    &copies) ||
 		    nfsd4_revoke_states(nn, path.dentry->d_sb))
 			error = -EBUSY;
 	} else {
 		error = -EINVAL;
 	}
 	mutex_unlock(&nn->nfsd_mutex);
+	nfsd4_stop_copies(netns(file), &copies);
 out:
 	path_put(&path);
 	return error;
@@ -2891,6 +2894,7 @@ int nfsd_nl_unlock_filesystem_doit(struct sk_buff *skb,
 {
 	struct net *net = genl_info_net(info);
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
+	LIST_HEAD(copies);
 	struct path path;
 	int error;
 
@@ -2913,13 +2917,14 @@ int nfsd_nl_unlock_filesystem_doit(struct sk_buff *skb,
 
 	mutex_lock(&nn->nfsd_mutex);
 	if (test_bit(NFSD_NET_UP, &nn->flags)) {
-		if (nfsd4_cancel_copy_by_sb(net, path.dentry->d_sb) ||
+		if (nfsd4_cancel_copy_by_sb(net, path.dentry->d_sb, &copies) ||
 		    nfsd4_revoke_states(nn, path.dentry->d_sb))
 			error = -EBUSY;
 	} else {
 		error = -EINVAL;
 	}
 	mutex_unlock(&nn->nfsd_mutex);
+	nfsd4_stop_copies(net, &copies);
 out:
 	path_put(&path);
 	return error;

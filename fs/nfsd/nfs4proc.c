@@ -1892,9 +1892,13 @@ static bool nfsd4_copy_frozen(const struct nfsd4_copy *copy)
  * nfsd4_cancel_copy_by_sb - cancel async copy operations on @sb
  * @net: net namespace containing the copy operations
  * @sb: targeted superblock
+ * @to_stop: list to move the cancelled copies to
  *
  * Cancels nothing if a copy on @sb has a file on a frozen filesystem:
- * stopping that copy would wait for the thaw.
+ * stopping that copy would wait for the thaw. Otherwise moves each copy
+ * on @sb to @to_stop, for nfsd4_stop_copies() to stop once the caller
+ * has dropped nfsd_mutex: a freeze that starts after the check can still
+ * make stopping a copy wait for the thaw.
  *
  * Context: Caller must hold nn->nfsd_mutex with NFSD_NET_UP set.  Outside
  *          that window nn->conf_id_hashtbl is unallocated or freed,
@@ -1902,13 +1906,13 @@ static bool nfsd4_copy_frozen(const struct nfsd4_copy *copy)
  *
  * Return: 0, or -EBUSY if a copy on @sb has a file on a frozen filesystem.
  */
-int nfsd4_cancel_copy_by_sb(struct net *net, struct super_block *sb)
+int nfsd4_cancel_copy_by_sb(struct net *net, struct super_block *sb,
+			    struct list_head *to_stop)
 {
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
 	struct nfsd4_async_copy *copy, *tmp;
 	struct nfs4_client *clp;
 	unsigned int idhashval;
-	LIST_HEAD(to_cancel);
 
 	lockdep_assert_held(&nn->nfsd_mutex);
 	spin_lock(&nn->client_lock);
@@ -1943,6 +1947,11 @@ int nfsd4_cancel_copy_by_sb(struct net *net, struct super_block *sb)
 				if (nfsd4_copy_on_sb(&copy->cp_copy, sb)) {
 					refcount_inc(&copy->refcount);
 					/*
+					 * nfs4_state_shutdown_net() waits for
+					 * nfsd4_stop_copies() to stop it.
+					 */
+					atomic_inc(&nn->stopping_async_copies);
+					/*
 					 * Hold a reference on the client while
 					 * nfsd4_stop_copy() runs. Unlike
 					 * nfsd4_unhash_copy(), cp_clp is not
@@ -1955,15 +1964,32 @@ int nfsd4_cancel_copy_by_sb(struct net *net, struct super_block *sb)
 					copy->cp_copy.nfserr = nfserr_admin_revoked;
 					set_bit(NFSD4_COPY_F_CB_ERROR,
 						&copy->cp_copy.cp_flags);
-					list_move(&copy->copies, &to_cancel);
+					list_move(&copy->copies, to_stop);
 				}
 			}
 			spin_unlock(&clp->async_lock);
 		}
 	}
 	spin_unlock(&nn->client_lock);
+	return 0;
+}
 
-	list_for_each_entry_safe(copy, tmp, &to_cancel, copies) {
+/**
+ * nfsd4_stop_copies - stop the copies nfsd4_cancel_copy_by_sb() cancelled
+ * @net: net namespace containing the copy operations
+ * @to_stop: the list nfsd4_cancel_copy_by_sb() moved them to
+ *
+ * Waits for each copy's thread to exit and releases the copy. A copy
+ * can wait for a thaw of either of its filesystems, so the caller must
+ * not hold nfsd_mutex, which nfs4_state_shutdown_net() holds while it
+ * waits for this to finish.
+ */
+void nfsd4_stop_copies(struct net *net, struct list_head *to_stop)
+{
+	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
+	struct nfsd4_async_copy *copy, *tmp;
+
+	list_for_each_entry_safe(copy, tmp, to_stop, copies) {
 		struct nfs4_client *clp = copy->cp_copy.cp_clp;
 
 		list_del_init(&copy->copies);
@@ -1971,8 +1997,9 @@ int nfsd4_cancel_copy_by_sb(struct net *net, struct super_block *sb)
 		/* Reaper can't reach the unlinked copy; drop the membership ref here. */
 		nfs4_put_copy(copy);
 		nfsd4_put_client(clp);
+		if (atomic_dec_and_test(&nn->stopping_async_copies))
+			wake_up_var(&nn->stopping_async_copies);
 	}
-	return 0;
 }
 
 #ifdef CONFIG_NFSD_V4_2_INTER_SSC
