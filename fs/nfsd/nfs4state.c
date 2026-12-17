@@ -32,6 +32,7 @@
 *
 */
 
+#include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/slab.h>
@@ -1507,9 +1508,9 @@ static void nfsd4_finalize_deleg_timestamps(struct nfs4_delegation *dp, struct f
 	 * FMODE_NOCMTIME is clear now, so nothing later sets the times.
 	 * DELEGRETURN waits for a thaw as the WRITEs did. The laundromat
 	 * and NFSD shutdown may not, so they leave the times alone while
-	 * the filesystem is frozen. A caller that already holds freeze
-	 * protection says so: taking it again could fail, or wait for a
-	 * freeze that waits for the caller.
+	 * the filesystem is frozen. Revoking state to unlock a filesystem
+	 * already holds freeze protection: taking it again could fail, or
+	 * wait for a freeze that waits for the caller.
 	 */
 	switch (freeze) {
 	case NFSD4_FREEZE_WAIT:
@@ -2132,7 +2133,25 @@ static void revoke_ol_stid(struct nfs4_client *clp,
 		spin_unlock(&clp->cl_lock);
 }
 
-static void revoke_one_stid(struct nfsd_net *nn, struct nfs4_client *clp,
+/*
+ * Revoking @stid, or putting the caller's reference on it after, can drop
+ * nfsd's last reference to an unlinked file, and the final iput then waits
+ * for a frozen filesystem to thaw. The caller holds nfsd_mutex, so rather
+ * than wait, it gets freeze protection on @stid's filesystem before it
+ * looks @stid up (see revoke_walk_start()), and holds it until it has put
+ * @stid. While SB_FREEZE_WRITE is held, a freeze can't go on to
+ * SB_FREEZE_FS, so that iput can't wait for a thaw.
+ *
+ * Don't wait for st_mutex under that protection, though. A task holding
+ * st_mutex can wait for a thaw of another filesystem: on overlayfs, an
+ * OPEN's copy-up or truncate takes SB_FREEZE_WRITE on the upper one. And
+ * that would order sb_writers before st_mutex, where such an OPEN orders
+ * st_mutex before sb_writers. If st_mutex is busy, return false; the
+ * caller drops freeze protection and tries again.
+ *
+ * Return: false if @stid's st_mutex was busy and it wasn't revoked.
+ */
+static bool revoke_one_stid(struct nfsd_net *nn, struct nfs4_client *clp,
 			    struct nfs4_stid *stid)
 {
 	struct nfs4_ol_stateid *stp;
@@ -2140,14 +2159,10 @@ static void revoke_one_stid(struct nfsd_net *nn, struct nfs4_client *clp,
 
 	switch (stid->sc_type) {
 	case SC_TYPE_OPEN:
-		stp = openlockstateid(stid);
-		mutex_lock_nested(&stp->st_mutex, OPEN_STATEID_MUTEX);
-		revoke_ol_stid(clp, stp);
-		mutex_unlock(&stp->st_mutex);
-		break;
 	case SC_TYPE_LOCK:
 		stp = openlockstateid(stid);
-		mutex_lock_nested(&stp->st_mutex, LOCK_STATEID_MUTEX);
+		if (!mutex_trylock(&stp->st_mutex))
+			return false;
 		revoke_ol_stid(clp, stp);
 		mutex_unlock(&stp->st_mutex);
 		break;
@@ -2162,7 +2177,7 @@ static void revoke_one_stid(struct nfsd_net *nn, struct nfs4_client *clp,
 			dp = NULL;
 		spin_unlock(&nn->deleg_lock);
 		if (dp) {
-			revoke_delegation(dp, NFSD4_FREEZE_TRY);
+			revoke_delegation(dp, NFSD4_FREEZE_HELD);
 			drop_stid_export(clp, stid);
 		} else
 			nfs4_put_stid(stid);
@@ -2179,6 +2194,46 @@ static void revoke_one_stid(struct nfsd_net *nn, struct nfs4_client *clp,
 		drop_stid_export(clp, stid);
 		break;
 	}
+	return true;
+}
+
+/*
+ * Get freeze protection on @sb for revoking one state, before looking the
+ * state up, so that a failure leaves no reference to put. Doesn't sleep:
+ * the caller holds client_lock.
+ */
+static bool revoke_walk_start(struct super_block *sb)
+{
+	return sb_start_write_trylock(sb);
+}
+
+/* Wait up to a second, in all, for a state's busy st_mutex */
+#define REVOKE_BUSY_WAIT_MS	10
+#define REVOKE_BUSY_TRIES	100
+
+/*
+ * Revoke @stid, found under freeze protection on @sb, and put it and the
+ * protection. If its st_mutex was busy, wait a little, with nothing held
+ * but nfsd_mutex, so that the caller can look it up again.
+ *
+ * Return: false if the caller has waited too long for a busy state.
+ */
+static bool revoke_walk_one(struct nfsd_net *nn, struct nfs4_client *clp,
+			    struct nfs4_stid *stid, struct super_block *sb,
+			    unsigned int *busy)
+{
+	bool revoked = revoke_one_stid(nn, clp, stid);
+
+	nfs4_put_stid(stid);
+	sb_end_write(sb);
+	if (revoked) {
+		*busy = 0;
+		return true;
+	}
+	if (++*busy > REVOKE_BUSY_TRIES)
+		return false;
+	msleep(REVOKE_BUSY_WAIT_MS);
+	return true;
 }
 
 /**
@@ -2198,11 +2253,17 @@ static void revoke_one_stid(struct nfsd_net *nn, struct nfs4_client *clp,
  * Context: Caller must hold nn->nfsd_mutex with NFSD_NET_UP set.  Outside
  *          that window nn->conf_id_hashtbl is unallocated or freed,
  *          so the walk would dereference a NULL or dangling pointer.
+ *
+ * Return: 0, or -EBUSY if the filesystem is frozen, or if a state stays
+ *         busy for about a second. The walk stops then; states revoked
+ *         before then stay revoked.
  */
-void nfsd4_revoke_states(struct nfsd_net *nn, struct super_block *sb)
+int nfsd4_revoke_states(struct nfsd_net *nn, struct super_block *sb)
 {
+	unsigned int busy = 0;
 	unsigned int idhashval;
 	unsigned int sc_types;
+	int ret = 0;
 
 	lockdep_assert_held(&nn->nfsd_mutex);
 
@@ -2224,27 +2285,39 @@ void nfsd4_revoke_states(struct nfsd_net *nn, struct super_block *sb)
 			 */
 			if (is_client_expired(clp))
 				continue;
-			stid = find_one_sb_stid(clp, sb, sc_types);
-			if (stid) {
-				atomic_inc(&clp->cl_rpc_users);
-				spin_unlock(&nn->client_lock);
-				revoke_one_stid(nn, clp, stid);
-				nfs4_put_stid(stid);
-				spin_lock(&nn->client_lock);
-				if (clp->cl_minorversion == 0)
-					/* Allow cleanup after a lease period.
-					 * store_release ensures cleanup will
-					 * see any newly revoked states if it
-					 * sees the time updated.
-					 */
-					nn->nfs40_last_revoke =
-						ktime_get_boottime_seconds();
-				put_client_no_renew_locked(clp);
-				goto retry;
+			if (!revoke_walk_start(sb)) {
+				ret = -EBUSY;
+				goto out;
 			}
+			stid = find_one_sb_stid(clp, sb, sc_types);
+			if (!stid) {
+				sb_end_write(sb);
+				continue;
+			}
+			atomic_inc(&clp->cl_rpc_users);
+			spin_unlock(&nn->client_lock);
+			if (!revoke_walk_one(nn, clp, stid, sb, &busy)) {
+				spin_lock(&nn->client_lock);
+				put_client_no_renew_locked(clp);
+				ret = -EBUSY;
+				goto out;
+			}
+			spin_lock(&nn->client_lock);
+			if (clp->cl_minorversion == 0)
+				/* Allow cleanup after a lease period.
+				 * store_release ensures cleanup will
+				 * see any newly revoked states if it
+				 * sees the time updated.
+				 */
+				nn->nfs40_last_revoke =
+					ktime_get_boottime_seconds();
+			put_client_no_renew_locked(clp);
+			goto retry;
 		}
 	}
+out:
 	spin_unlock(&nn->client_lock);
+	return ret;
 }
 
 static struct nfs4_stid *find_one_export_stid(struct nfs4_client *clp,
@@ -2286,11 +2359,17 @@ static struct nfs4_stid *find_one_export_stid(struct nfs4_client *clp,
  * Context: Caller must hold nn->nfsd_mutex with NFSD_NET_UP set.  Outside
  *          that window nn->conf_id_hashtbl is unallocated or freed,
  *          so the walk would dereference a NULL or dangling pointer.
+ *
+ * Return: 0, or -EBUSY if the filesystem is frozen, as for
+ *         nfsd4_revoke_states().
  */
-void nfsd4_revoke_export_states(struct nfsd_net *nn, const struct path *path)
+int nfsd4_revoke_export_states(struct nfsd_net *nn, const struct path *path)
 {
+	struct super_block *sb = path->dentry->d_sb;
+	unsigned int busy = 0;
 	unsigned int idhashval;
 	unsigned int sc_types;
+	int ret = 0;
 
 	lockdep_assert_held(&nn->nfsd_mutex);
 
@@ -2307,22 +2386,34 @@ void nfsd4_revoke_export_states(struct nfsd_net *nn, const struct path *path)
 			/* Skip or pin clp as in nfsd4_revoke_states(). */
 			if (is_client_expired(clp))
 				continue;
-			stid = find_one_export_stid(clp, path, sc_types);
-			if (stid) {
-				atomic_inc(&clp->cl_rpc_users);
-				spin_unlock(&nn->client_lock);
-				revoke_one_stid(nn, clp, stid);
-				nfs4_put_stid(stid);
-				spin_lock(&nn->client_lock);
-				if (clp->cl_minorversion == 0)
-					nn->nfs40_last_revoke =
-						ktime_get_boottime_seconds();
-				put_client_no_renew_locked(clp);
-				goto retry;
+			if (!revoke_walk_start(sb)) {
+				ret = -EBUSY;
+				goto out;
 			}
+			stid = find_one_export_stid(clp, path, sc_types);
+			if (!stid) {
+				sb_end_write(sb);
+				continue;
+			}
+			atomic_inc(&clp->cl_rpc_users);
+			spin_unlock(&nn->client_lock);
+			if (!revoke_walk_one(nn, clp, stid, sb, &busy)) {
+				spin_lock(&nn->client_lock);
+				put_client_no_renew_locked(clp);
+				ret = -EBUSY;
+				goto out;
+			}
+			spin_lock(&nn->client_lock);
+			if (clp->cl_minorversion == 0)
+				nn->nfs40_last_revoke =
+					ktime_get_boottime_seconds();
+			put_client_no_renew_locked(clp);
+			goto retry;
 		}
 	}
+out:
 	spin_unlock(&nn->client_lock);
+	return ret;
 }
 
 static inline int
